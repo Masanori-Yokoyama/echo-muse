@@ -278,6 +278,9 @@ class MainActivity : Activity() {
     private lateinit var clockTextView: TextView
     private lateinit var dateTextView: TextView
     private lateinit var pinnedNoticeView: TextView
+    private lateinit var nowPlayingBox: LinearLayout
+    private lateinit var nowPlayingTitle: TextView
+    private lateinit var nowPlayingArtist: TextView
     private lateinit var standbyNightBtn: TextView
     private lateinit var standbyPrimaryCard: FrameLayout
     private lateinit var standbyAvatarImage: ImageView
@@ -719,13 +722,35 @@ class MainActivity : Activity() {
             setPadding(44, 0, 44, 0)
         }
         standbyPrimaryCard.addView(standbyPrimaryTitle, MATCH_PARENT, MATCH_PARENT)
-        talk = label("", 25, true).apply {
-            setTextColor(ink)
-            maxLines = 1
+        val bottomRow = FrameLayout(context).apply { clipChildren = false }
+        nowPlayingBox = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(0x330A1536, 18f)
+            setPadding(16, 8, 16, 8)
+            visibility = View.GONE
+            nowPlayingTitle = label("", 21, true).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            nowPlayingArtist = label("", 17).apply {
+                setTextColor(0xFFCFE0FF.toInt())
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(nowPlayingTitle, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(nowPlayingArtist, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = 2 })
+        }
+        bottomRow.place(nowPlayingBox, 0, 4, 350, 74)
+        talk = label("", 1).apply {
+            setPadding(20, 0, 20, 0)
             setOnClickListener { standbyPrimaryCard.performClick() }
         }
-        panel.place(talk, 40, 372, 438, 74)
-        walk = StandbyMotion(panel, lake, shade, portrait, clock, talk, listOf(gear, standbyNightBtn, brand))
+        bottomRow.place(talk, 364, 4, 74, 74)
+        panel.place(bottomRow, 40, 368, 438, 82)
+        walk = StandbyMotion(panel, lake, shade, portrait, clock, bottomRow, listOf(gear, standbyNightBtn, brand))
     }
 
     private fun buildCallLayout() = FrameLayout(this).apply {
@@ -1700,14 +1725,31 @@ class MainActivity : Activity() {
             ErrorSeverity.NETWORK_WARNING -> getString(R.string.standby_action_reconnect)
             else -> if (blocked) getString(R.string.standby_action_unmute_top) else getString(R.string.standby_action_tap_to_talk)
         }
-        if (talk.text != action) {
-            talk.text = action
-            val inset = if (blocked || st.errorSeverity != ErrorSeverity.NONE) 16 else 96
-            talk.setPadding(inset, 0, inset, 0)
+        val talkKey = "$blocked:${st.errorSeverity}"
+        if (talk.tag != talkKey) {
+            talk.tag = talkKey
+            talk.contentDescription = action
             talk.background = roundedBg(if (blocked) 0x20FFFFFF else mint, 37f)
-            talk.setTextColor(if (blocked) Color.WHITE else ink)
-            if (blocked || st.errorSeverity != ErrorSeverity.NONE) talk.setCompoundDrawables(null, null, null, null)
-            else talk.icon(R.drawable.ic_mic, 30, ink)
+            talk.icon(
+                if (blocked) R.drawable.ic_muted else R.drawable.ic_mic,
+                34,
+                if (blocked) Color.WHITE else ink,
+            )
+        }
+        val title = st.nowPlayingTitle
+        val artist = st.nowPlayingArtist
+        if (title.isNotEmpty()) {
+            nowPlayingBox.visibility = View.VISIBLE
+            val displayTitle = "♪ $title"
+            if (nowPlayingTitle.text != displayTitle) nowPlayingTitle.text = displayTitle
+            if (artist.isNotEmpty()) {
+                nowPlayingArtist.visibility = View.VISIBLE
+                if (nowPlayingArtist.text != artist) nowPlayingArtist.text = artist
+            } else {
+                nowPlayingArtist.visibility = View.GONE
+            }
+        } else {
+            nowPlayingBox.visibility = View.GONE
         }
         if (micState.tag != muted) {
             micState.tag = muted

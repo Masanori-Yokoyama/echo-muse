@@ -277,6 +277,8 @@ object EchoMuseRuntime {
     private var customWakeStore: CustomWakeStore? = null
     @Volatile
     private var customWakeProfile: CustomWakeProfile? = null
+    @Volatile
+    private var nowPlayingMonitor: NowPlayingMonitor? = null
     private val enrollmentLock = Any()
     private val enrollmentTemplates = mutableListOf<List<FloatArray>>()
 
@@ -344,6 +346,12 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 customWakeStore = wakeStore
                 val loadedProfile = wakeStore.load()
                 customWakeProfile = loadedProfile
+                nowPlayingMonitor = NowPlayingMonitor(ctx) { info ->
+                    _state.update { s ->
+                        if (s.nowPlayingTitle == info.title && s.nowPlayingArtist == info.artist) s
+                        else s.copy(nowPlayingTitle = info.title, nowPlayingArtist = info.artist)
+                    }
+                }
                 _state.update { s ->
                     s.copy(
                         wakeThreshold = threshold,
@@ -371,6 +379,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         if (hasMic) {
             capture.ensureAudioLoop()
         }
+        nowPlayingMonitor?.refresh()
+    }
+
+    fun refreshNowPlaying() {
+        nowPlayingMonitor?.refresh()
     }
 
     fun attachVideoSurface(surface: Surface?) {
@@ -1628,6 +1641,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         ensureLinkLoop()
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
+        nowPlayingMonitor?.start()
         if (_state.value.hasMicPermission) {
             capture.ensureAudioLoop()
         }
