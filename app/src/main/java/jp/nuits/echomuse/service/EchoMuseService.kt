@@ -323,7 +323,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
-- Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
+- For music requests on this device (such as playing an artist, song, album, or "play something" on Amazon Music), ALWAYS use `media.play_search` with `query` (or empty `query` for recommended music) instead of asking the user to connect Spotify or pick manually. Also use `media.play`, `media.pause` (for stop requests), `media.next`, `media.previous`, and `media.now_playing`.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -2156,7 +2156,19 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             ) { params -> invokeGuarded("display.set_brightness", params) },
         ) + chatCommands(session, ownerKey) + MediaControls.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
-        }
+        } + listOf(
+            Command(
+                name = MediaControls.PLAY_SEARCH,
+                description = "Search and play music by artist, song, album, or empty query (play anything) on the media player (e.g. Amazon Music).",
+                optional = mapOf(
+                    "query" to Parameter(JsonType.STRING, "Search query such as artist, song, album, or playlist. Empty string plays recommended music."),
+                    "artist" to Parameter(JsonType.STRING, "Optional artist name."),
+                    "title" to Parameter(JsonType.STRING, "Optional track title."),
+                    "album" to Parameter(JsonType.STRING, "Optional album title."),
+                    "focus" to Parameter(JsonType.STRING, "Optional focus: artist, track, album, playlist, or any."),
+                ),
+            ) { params -> invokeGuarded(MediaControls.PLAY_SEARCH, params) },
+        )
     }
 
     internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
