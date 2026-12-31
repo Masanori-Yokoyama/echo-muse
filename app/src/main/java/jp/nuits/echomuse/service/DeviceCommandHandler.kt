@@ -27,13 +27,13 @@ internal class DeviceCommandHandler(
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
         return when (name) {
-            in MediaControls.descriptions -> {
+            in MediaControls.descriptions, MediaControls.PLAY_SEARCH -> {
                 if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
                 if (!MediaControls.hasAccess(ctx)) throw CommandPermissions.missingAccess()
-                MediaControls.execute(ctx, name)
+                MediaControls.execute(ctx, name, params)
             }
             "audio.set_volume", "display.set_brightness" -> {
                 val value = (params.opt("percent") as? Number)?.toDouble()

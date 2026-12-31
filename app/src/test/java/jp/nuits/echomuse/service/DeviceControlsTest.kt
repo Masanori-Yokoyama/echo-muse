@@ -67,6 +67,7 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
+                "media.play_search",
             ),
             names,
         )
@@ -86,10 +87,26 @@ class DeviceControlsTest {
     }
 
     @Test fun rejectsUnpairedMediaAccess() {
-        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing")) {
+        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing", "media.play_search")) {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
         }
+    }
+
+    @Test fun buildsMediaSearchRequestsForArtistEmptyAndInvalidFocus() {
+        val artistOnly = MediaControls.buildSearchRequest(JSONObject().put("artist", "米津玄師"))
+        assertEquals("米津玄師", artistOnly.query)
+        assertEquals("米津玄師", artistOnly.artist)
+        assertEquals("vnd.android.cursor.item/artist", artistOnly.focusMimeType)
+
+        val playAnything = MediaControls.buildSearchRequest(JSONObject())
+        assertEquals("", playAnything.query)
+        assertEquals(null, playAnything.focusMimeType)
+
+        val invalidFocus = expectFailure {
+            MediaControls.buildSearchRequest(JSONObject().put("query", "Ado").put("focus", "invalid"))
+        }
+        assertEquals("invalid_params", invalidFocus.code)
     }
 
     @Test fun rejectsInvalidInputsAndUnpairedChanges() {
