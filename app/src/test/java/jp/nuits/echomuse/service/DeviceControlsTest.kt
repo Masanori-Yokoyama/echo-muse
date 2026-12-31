@@ -68,6 +68,10 @@ class DeviceControlsTest {
                 "media.previous",
                 "media.now_playing",
                 "media.play_search",
+                "light.get_status",
+                "light.set_power",
+                "light.set_brightness",
+                "light.set_color_temperature",
             ),
             names,
         )
@@ -107,6 +111,33 @@ class DeviceControlsTest {
             MediaControls.buildSearchRequest(JSONObject().put("query", "Ado").put("focus", "invalid"))
         }
         assertEquals("invalid_params", invalidFocus.code)
+    }
+
+    @Test fun validatesSwitchBotLightParametersAndSignature() {
+        assertEquals(true, SwitchBotLightControls.parsePower(JSONObject().put("on", true)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parsePower(JSONObject().put("on", "yes"))
+        }.code)
+
+        assertEquals(1, SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 1)))
+        assertEquals(100, SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 100)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 0))
+        }.code)
+
+        assertEquals(2700, SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 2700)))
+        assertEquals(6500, SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 6500)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 2600))
+        }.code)
+
+        val sign = SwitchBotApiClient.computeSign("token", "secret", "1700000000000", "nonce-1")
+        assertTrue(sign.isNotEmpty() && sign == sign.uppercase())
+
+        val devices = JSONObject(
+            """{"statusCode":100,"body":{"deviceList":[{"deviceId":"HUB1","deviceType":"Hub Mini"},{"deviceId":"LIGHT1","deviceType":"Ceiling Light"}]}}""",
+        )
+        assertEquals("LIGHT1", SwitchBotApiClient.findCeilingLightId(devices))
     }
 
     @Test fun rejectsInvalidInputsAndUnpairedChanges() {
