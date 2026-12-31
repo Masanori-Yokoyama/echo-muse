@@ -12,7 +12,12 @@ data class WakeTest(
     val means: List<Float> = emptyList(),
     val failed: Boolean = false,
     val startedAtElapsedMs: Long = 0L,
+    val customDetected: Boolean = false,
+    val customBestScore: Float? = null,
+    val customThreshold: Float? = null,
 ) {
+    val anyDetected: Boolean get() = detected || customDetected
+
     companion object {
         const val LOW = 26
         const val DEFAULT = 22
@@ -47,6 +52,8 @@ internal class WakeMeasurement(val request: WakeTest) {
 
     private val means = mutableListOf<Float>()
     private var detected = false
+    private var customDetected = false
+    private var customBestScore: Float? = null
     private var preparedFrames = 0
 
     /**
@@ -67,9 +74,24 @@ internal class WakeMeasurement(val request: WakeTest) {
         return means.size * RealtimeVoiceCall.FRAME_SAMPLES >= 3 * RealtimeVoiceCall.SAMPLE_RATE
     }
 
+    fun recordCustom(score: Float, triggered: Boolean) {
+        if (score.isFinite()) {
+            val prev = customBestScore
+            if (prev == null || score < prev) {
+                customBestScore = score
+            }
+        }
+        customDetected = customDetected || triggered
+    }
+
     fun result(peakScore: Float) = request.copy(
-        running = false, detected = detected, peakScore = peakScore,
-        peakMean = means.max(), means = means.toList(),
+        running = false,
+        detected = detected,
+        peakScore = peakScore,
+        peakMean = means.max(),
+        means = means.toList(),
+        customDetected = customDetected,
+        customBestScore = customBestScore,
     )
 }
 

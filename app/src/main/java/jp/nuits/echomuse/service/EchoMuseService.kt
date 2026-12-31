@@ -46,6 +46,10 @@ import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.R
 import jp.nuits.echomuse.audio.EarconPlayer
 import jp.nuits.echomuse.ui.MainActivity
+import jp.nuits.echomuse.wake.CustomWakeEngine
+import jp.nuits.echomuse.wake.CustomWakeProfile
+import jp.nuits.echomuse.wake.CustomWakeStore
+import jp.nuits.echomuse.wake.DtwMatcher
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.audio.AndroidSoundPlayer
 import jp.nuits.muse.audio.PlaybackEchoGuard
@@ -269,6 +273,12 @@ object EchoMuseRuntime {
     )
     private val preRollBuffer = PreRollFrameBuffer()
     private val wakeCalls = WakeCallGuard()
+    @Volatile
+    private var customWakeStore: CustomWakeStore? = null
+    @Volatile
+    private var customWakeProfile: CustomWakeProfile? = null
+    private val enrollmentLock = Any()
+    private val enrollmentTemplates = mutableListOf<List<FloatArray>>()
 
     private val capture = AudioCaptureLoop(
         scope = scope,
@@ -280,7 +290,9 @@ object EchoMuseRuntime {
         muteCallInput = { captureStart, now ->
             shouldMuteCallMicForSound(nowElapsedMs = now, captureStartElapsedMs = captureStart)
         },
-        onWake = { generation -> startVoiceCall(wakeGeneration = generation) },
+        getCustomProfile = { customWakeProfile },
+        onWake = { generation, source, _ -> startVoiceCall(wakeGeneration = generation, wakeSource = source) },
+        onEnrollmentCapture = ::handleEnrollmentCapture,
     ) {
         hangupCall("input_overflow")
         _state.update {
@@ -325,10 +337,24 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                 val wakeEnabled = prefs.getBoolean("enabled", true)
                 val minutes = ctx.getSharedPreferences("call", Context.MODE_PRIVATE)
                     .getInt("limitMinutes", _state.value.callLimitMinutes)
-                _state.update { it.copy(wakeThreshold = threshold, wakeWordEnabled = wakeEnabled, callLimitMinutes = minutes) }
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
+                val wakeStore = CustomWakeStore(dir)
+                customWakeStore = wakeStore
+                val loadedProfile = wakeStore.load()
+                customWakeProfile = loadedProfile
+                _state.update { s ->
+                    s.copy(
+                        wakeThreshold = threshold,
+                        wakeWordEnabled = wakeEnabled,
+                        callLimitMinutes = minutes,
+                        customWakeRegistered = loadedProfile?.isRegistered == true,
+                        customWakeEnabled = loadedProfile?.enabled == true,
+                        customWakeThreshold = loadedProfile?.threshold ?: DtwMatcher.DEFAULT_THRESHOLD,
+                        customWakeCalibratedThreshold = loadedProfile?.calibratedThreshold ?: DtwMatcher.DEFAULT_THRESHOLD,
+                    )
+                }
             }
         }
         refreshStateFromDisk()
@@ -383,6 +409,9 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         activeCallOwnerKey = ""
         store = testStore
         storeDir = testStoreDir
+        customWakeStore = testStoreDir?.let { CustomWakeStore(it) }
+        customWakeProfile = customWakeStore?.load()
+        synchronized(enrollmentLock) { enrollmentTemplates.clear() }
         if (initialState != null) {
             _state.value = initialState
         }
@@ -507,12 +536,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             ?.edit()?.putBoolean("enabled", enabled)?.apply()
         if (enabled) pendingEndCalls.resumeListening()
         val stop = synchronized(callLock) {
+            synchronized(enrollmentLock) { enrollmentTemplates.clear() }
             _state.update {
                 it.copy(
                     wakeWordEnabled = enabled,
                     wakeTuning = false,
                     wakeTest = null,
                     wakeTestSettling = false,
+                    customWakeEnrollment = null,
                 ).clearEndWarning()
             }
             if (enabled) {
@@ -521,6 +552,248 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
             } else wakeCalls.disable(activeCallGen)
         }
         if (stop != null) hangupCall(expectedCall = stop)
+    }
+
+    fun setCustomWakeEnabled(enabled: Boolean) {
+        val current = customWakeProfile ?: return
+        val updated = current.copy(enabled = enabled)
+        customWakeProfile = updated
+        try {
+            customWakeStore?.save(updated)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist custom wake enabled flag: ${e.message}")
+        }
+        _state.update { it.copy(customWakeEnabled = enabled) }
+        wakeCalls.reset()
+    }
+
+    fun setCustomWakeThreshold(threshold: Float) {
+        val clamped = threshold.coerceIn(DtwMatcher.MIN_THRESHOLD, DtwMatcher.MAX_THRESHOLD)
+        val current = customWakeProfile ?: return
+        val updated = current.copy(threshold = clamped)
+        customWakeProfile = updated
+        try {
+            customWakeStore?.save(updated)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to persist custom wake threshold: ${e.message}")
+        }
+        _state.update { it.copy(customWakeThreshold = clamped) }
+        wakeCalls.reset()
+    }
+
+    fun deleteCustomWakeProfile() {
+        customWakeProfile = null
+        try {
+            customWakeStore?.delete()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to delete custom wake profile: ${e.message}")
+        }
+        synchronized(enrollmentLock) { enrollmentTemplates.clear() }
+        _state.update {
+            it.copy(
+                customWakeRegistered = false,
+                customWakeEnabled = false,
+                customWakeThreshold = DtwMatcher.DEFAULT_THRESHOLD,
+                customWakeCalibratedThreshold = DtwMatcher.DEFAULT_THRESHOLD,
+                customWakeEnrollment = null,
+            )
+        }
+        wakeCalls.reset()
+    }
+
+    fun beginCustomWakeEnrollment(): Boolean = synchronized(callLock) {
+        val state = _state.value
+        if (isCallActive || !state.wakeWordEnabled || !state.hasMicPermission || state.effectiveStage != ScreenStage.STANDBY) {
+            return false
+        }
+        synchronized(enrollmentLock) { enrollmentTemplates.clear() }
+        _state.update {
+            it.copy(
+                wakeTest = null,
+                wakeTestSettling = false,
+                wakeListeningActive = false,
+                customWakeEnrollment = CustomWakeEnrollmentState(step = EnrollmentStep.SAMPLE_1, listening = true),
+            )
+        }
+        wakeCalls.reset()
+        true
+    }
+
+    fun startEnrollmentListening() {
+        _state.update { s ->
+            val cur = s.customWakeEnrollment ?: return@update s
+            if (cur.step == EnrollmentStep.READY_TO_SAVE) return@update s
+            s.copy(customWakeEnrollment = cur.copy(listening = true, lastIssue = null))
+        }
+    }
+
+    fun stopEnrollmentListening() {
+        _state.update { s ->
+            val cur = s.customWakeEnrollment ?: return@update s
+            s.copy(customWakeEnrollment = cur.copy(listening = false))
+        }
+    }
+
+    fun applySuggestedEnrollmentThreshold() {
+        _state.update { s ->
+            val cur = s.customWakeEnrollment ?: return@update s
+            val suggested = cur.suggestedThreshold ?: return@update s
+            val nextStep = when (cur.step) {
+                EnrollmentStep.POSITIVE_TEST -> EnrollmentStep.NEGATIVE_TEST
+                EnrollmentStep.NEGATIVE_TEST -> EnrollmentStep.READY_TO_SAVE
+                else -> cur.step
+            }
+            s.copy(
+                customWakeEnrollment = cur.copy(
+                    step = nextStep,
+                    workingThreshold = suggested,
+                    positivePassed = if (cur.step == EnrollmentStep.POSITIVE_TEST) true else cur.positivePassed,
+                    negativePassed = if (cur.step == EnrollmentStep.NEGATIVE_TEST) true else cur.negativePassed,
+                    suggestedThreshold = null,
+                    listening = nextStep == EnrollmentStep.NEGATIVE_TEST,
+                    lastIssue = null,
+                ),
+            )
+        }
+    }
+
+    fun retryCurrentEnrollmentStep() {
+        _state.update { s ->
+            val cur = s.customWakeEnrollment ?: return@update s
+            s.copy(
+                customWakeEnrollment = cur.copy(
+                    listening = cur.step != EnrollmentStep.READY_TO_SAVE,
+                    suggestedThreshold = null,
+                    lastIssue = null,
+                ),
+            )
+        }
+    }
+
+    fun commitCustomWakeEnrollment(): Boolean {
+        val enroll = _state.value.customWakeEnrollment ?: return false
+        if (!enroll.canSave) return false
+        val templates = synchronized(enrollmentLock) {
+            if (enrollmentTemplates.size < 3) return false
+            enrollmentTemplates.map { frames -> frames.map { it.copyOf() } }
+        }
+        val profile = CustomWakeProfile(
+            enabled = true,
+            threshold = enroll.workingThreshold.coerceIn(DtwMatcher.MIN_THRESHOLD, DtwMatcher.MAX_THRESHOLD),
+            calibratedThreshold = enroll.calibratedThreshold.coerceIn(DtwMatcher.MIN_THRESHOLD, DtwMatcher.MAX_THRESHOLD),
+            templates = templates,
+        )
+        return try {
+            customWakeStore?.save(profile)
+            customWakeProfile = profile
+            synchronized(enrollmentLock) { enrollmentTemplates.clear() }
+            _state.update {
+                it.copy(
+                    customWakeRegistered = true,
+                    customWakeEnabled = true,
+                    customWakeThreshold = profile.threshold,
+                    customWakeCalibratedThreshold = profile.calibratedThreshold,
+                    customWakeEnrollment = null,
+                )
+            }
+            wakeCalls.reset()
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to save custom wake profile: ${e.message}")
+            false
+        }
+    }
+
+    fun cancelCustomWakeEnrollment() {
+        synchronized(enrollmentLock) { enrollmentTemplates.clear() }
+        _state.update { it.copy(customWakeEnrollment = null) }
+        wakeCalls.reset()
+    }
+
+    internal fun handleEnrollmentCapture(capture: CustomWakeEngine.UtteranceCapture) {
+        val cur = _state.value.customWakeEnrollment ?: return
+        if (!cur.listening) return
+
+        Log.i(
+            TAG,
+            "CustomWake enrollment capture: step=${cur.step} ms=${capture.utteranceMs} " +
+                "peakRms=${"%.4f".format(capture.peakRms)} issue=${capture.issue} frames=${capture.features?.size ?: 0}",
+        )
+
+        val features = capture.features
+        if (features == null) {
+            _state.update { s ->
+                val active = s.customWakeEnrollment ?: return@update s
+                s.copy(customWakeEnrollment = active.copy(lastIssue = capture.issue, listening = true))
+            }
+            return
+        }
+
+        when (cur.step) {
+            EnrollmentStep.SAMPLE_1, EnrollmentStep.SAMPLE_2, EnrollmentStep.SAMPLE_3 -> {
+                val (count, cal) = synchronized(enrollmentLock) {
+                    enrollmentTemplates.add(features)
+                    val c = enrollmentTemplates.size
+                    val calibration = if (c >= 3) DtwMatcher.calibrate(enrollmentTemplates) else null
+                    c to calibration
+                }
+                val nextStep = when (count) {
+                    1 -> EnrollmentStep.SAMPLE_2
+                    2 -> EnrollmentStep.SAMPLE_3
+                    else -> EnrollmentStep.POSITIVE_TEST
+                }
+                _state.update { s ->
+                    val active = s.customWakeEnrollment ?: return@update s
+                    s.copy(
+                        customWakeEnrollment = active.copy(
+                            step = nextStep,
+                            sampleCount = count,
+                            calibratedThreshold = cal?.initialThreshold ?: active.calibratedThreshold,
+                            workingThreshold = cal?.initialThreshold ?: active.workingThreshold,
+                            listening = true,
+                            lastIssue = null,
+                        ),
+                    )
+                }
+            }
+            EnrollmentStep.POSITIVE_TEST -> {
+                val templates = synchronized(enrollmentLock) { enrollmentTemplates.toList() }
+                val match = DtwMatcher.match(features, templates)
+                val feedback = DtwMatcher.evaluatePositive(match.score, cur.workingThreshold)
+                _state.update { s ->
+                    val active = s.customWakeEnrollment ?: return@update s
+                    s.copy(
+                        customWakeEnrollment = active.copy(
+                            step = if (feedback.passed) EnrollmentStep.NEGATIVE_TEST else EnrollmentStep.POSITIVE_TEST,
+                            positiveScore = feedback.score,
+                            positivePassed = feedback.passed,
+                            suggestedThreshold = feedback.suggestedThreshold,
+                            listening = feedback.passed,
+                            lastIssue = null,
+                        ),
+                    )
+                }
+            }
+            EnrollmentStep.NEGATIVE_TEST -> {
+                val templates = synchronized(enrollmentLock) { enrollmentTemplates.toList() }
+                val match = DtwMatcher.match(features, templates)
+                val feedback = DtwMatcher.evaluateNegative(match.score, cur.workingThreshold, cur.positiveScore)
+                _state.update { s ->
+                    val active = s.customWakeEnrollment ?: return@update s
+                    s.copy(
+                        customWakeEnrollment = active.copy(
+                            step = if (feedback.passed) EnrollmentStep.READY_TO_SAVE else EnrollmentStep.NEGATIVE_TEST,
+                            negativeScore = feedback.score,
+                            negativePassed = feedback.passed,
+                            suggestedThreshold = feedback.suggestedThreshold,
+                            listening = false,
+                            lastIssue = null,
+                        ),
+                    )
+                }
+            }
+            EnrollmentStep.READY_TO_SAVE -> Unit
+        }
     }
 
     fun beginWakeTuning(): Boolean = synchronized(callLock) {
@@ -540,10 +813,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         true
     }
 
-    fun startWakeTest(threshold: Int) {
+    fun startWakeTest(threshold: Int, customThreshold: Float? = null) {
         val request = WakeTest(
             threshold = threshold.coerceIn(WakeTest.MIN_THRESHOLD, WakeTest.MAX_THRESHOLD),
             startedAtElapsedMs = SystemClock.elapsedRealtime(),
+            customThreshold = customThreshold ?: customWakeProfile?.takeIf { it.enabled }?.threshold,
         )
         synchronized(callLock) {
             if (!_state.value.wakeTuning || _state.value.wakeTest?.running == true) return
@@ -787,7 +1061,11 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         }
     }
 
-    fun startVoiceCall(threadId: String? = null, wakeGeneration: Long? = null): Boolean {
+    fun startVoiceCall(
+        threadId: String? = null,
+        wakeGeneration: Long? = null,
+        wakeSource: WakeTriggerSource = WakeTriggerSource.TAP,
+    ): Boolean {
         if (threadId != null && threadId.isBlank()) return false
         if (_state.value.suspendedVmId != null) return false
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -821,7 +1099,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
         val destination = threadId ?: chats?.threadId
         val callGen: Long
         synchronized(callLock) {
-            if (_state.value.wakeTuning || activeCallGen != 0L || closingCallJob?.isCompleted == false) {
+            if (_state.value.wakeTuning || _state.value.customWakeEnrollment != null || activeCallGen != 0L || closingCallJob?.isCompleted == false) {
                 return false
             }
             if (SystemClock.elapsedRealtime() < _state.value.postHangupGuardUntilElapsedMs) {
@@ -841,8 +1119,14 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 
         closeSoundPlayer()
 
+        val effectiveSource = when {
+            wakeGeneration == null -> WakeTriggerSource.TAP
+            wakeSource == WakeTriggerSource.TAP -> WakeTriggerSource.WAKEWORD_MODEL
+            else -> wakeSource
+        }
         if (!isCallGenActive(callGen)) return false
-        CallDiagnostics.record("call", if (wakeGeneration != null) "wake" else "manual")
+        CallDiagnostics.record("call", effectiveSource.diagnosticEvent)
+        Log.i(TAG, "Starting voice call: source=$effectiveSource wakeGeneration=$wakeGeneration")
         wakeDisplayAndBringToFront()
         EarconPlayer.playWakeChime()
 
