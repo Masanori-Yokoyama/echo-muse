@@ -326,6 +326,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
 - For music requests on this device (such as playing an artist, song, album, or "play something" on Amazon Music), ALWAYS use `media.play_search` with `query` (or empty `query` for recommended music) instead of asking the user to connect Spotify or pick manually. Also use `media.play`, `media.pause` (for stop requests), `media.next`, `media.previous`, and `media.now_playing`.
+- Use `light.get_status`, `light.set_power`, `light.set_brightness` (1-100%), and `light.set_color_temperature` (2700-6500K; 2700K warm, 4500K neutral, 6500K cool) to control the room ceiling light. If `unreachable` is returned, tell the user the wall switch may be off.
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
 
     fun initialize(context: Context) {
@@ -531,6 +532,16 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     errorMessage = "",
                 )
             }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun setSwitchBotConfig(token: String, secret: String, deviceId: String = ""): Result<Unit> {
+        val dir = storeDir ?: return Result.failure(IllegalStateException("Not initialized"))
+        return try {
+            SwitchBotConfigStore(dir).save(SwitchBotConfig(token = token, secret = secret, deviceId = deviceId))
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
@@ -2182,6 +2193,37 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
                     "focus" to Parameter(JsonType.STRING, "Optional focus: artist, track, album, playlist, or any."),
                 ),
             ) { params -> invokeGuarded(MediaControls.PLAY_SEARCH, params) },
+            Command(
+                name = SwitchBotLightControls.GET_STATUS,
+                description = "Get the current power, brightness percent, and color temperature of the room ceiling light.",
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.GET_STATUS, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_POWER,
+                description = "Turn the room ceiling light on or off.",
+                required = mapOf("on" to Parameter(JsonType.BOOLEAN, "True to turn on, false to turn off.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_POWER, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_BRIGHTNESS,
+                description = "Set the room ceiling light brightness from 1 to 100 percent.",
+                required = mapOf("percent" to Parameter(JsonType.INTEGER, "Brightness percentage from 1 to 100 inclusive.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_BRIGHTNESS, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_COLOR_TEMP,
+                description = "Set the room ceiling light color temperature in Kelvin (2700 warm to 6500 daylight).",
+                required = mapOf("kelvin" to Parameter(JsonType.INTEGER, "Color temperature in Kelvin from 2700 to 6500.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_COLOR_TEMP, params)
+            },
         )
     }
 
@@ -2301,6 +2343,7 @@ class EchoMuseService : Service() {
 class AdminCommandReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_SET_TOKEN = "jp.nuits.echomuse.ACTION_SET_TOKEN"
+        const val ACTION_SET_SWITCHBOT_CONFIG = "jp.nuits.echomuse.ACTION_SET_SWITCHBOT_CONFIG"
         const val ACTION_START_PAIRING = "jp.nuits.echomuse.ACTION_START_PAIRING"
         const val ACTION_STOP_PAIRING = "jp.nuits.echomuse.ACTION_STOP_PAIRING"
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
@@ -2324,6 +2367,18 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 resultCode = if (res.isSuccess) 0 else 1
                 resultData = if (res.isSuccess) {
                     "OK: ${EchoMuseRuntime.state.value.sdkTokenFingerprint}"
+                } else {
+                    "ERROR: ${res.exceptionOrNull()?.message}"
+                }
+            }
+            ACTION_SET_SWITCHBOT_CONFIG -> {
+                val tok = intent.getStringExtra("token") ?: ""
+                val sec = intent.getStringExtra("secret") ?: ""
+                val devId = intent.getStringExtra("device_id") ?: ""
+                val res = EchoMuseRuntime.setSwitchBotConfig(tok, sec, devId)
+                resultCode = if (res.isSuccess) 0 else 1
+                resultData = if (res.isSuccess) {
+                    "OK: switchbot config saved"
                 } else {
                     "ERROR: ${res.exceptionOrNull()?.message}"
                 }
