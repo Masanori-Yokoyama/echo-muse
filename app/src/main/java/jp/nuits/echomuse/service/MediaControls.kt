@@ -6,9 +6,12 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.media.MediaMetadata
+import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.service.notification.NotificationListenerService
 import android.util.Log
@@ -17,6 +20,102 @@ import org.json.JSONObject
 
 // Android grants session access to enabled notification listeners. No notification callbacks are needed.
 class MediaAccessService : NotificationListenerService()
+
+internal data class NowPlayingInfo(
+    val title: String = "",
+    val artist: String = "",
+)
+
+internal class NowPlayingMonitor(
+    private val context: Context,
+    private val onChanged: (NowPlayingInfo) -> Unit,
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val component = ComponentName(context, MediaAccessService::class.java)
+    private val lock = Any()
+    private var started = false
+    private var controllers: List<MediaController> = emptyList()
+    private var lastEmitted: NowPlayingInfo? = null
+
+    private val controllerCallback = object : MediaController.Callback() {
+        override fun onPlaybackStateChanged(state: PlaybackState?) = emitCurrent()
+        override fun onMetadataChanged(metadata: MediaMetadata?) = emitCurrent()
+        override fun onSessionDestroyed() = refresh()
+    }
+
+    private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { updated ->
+        rebindControllers(updated.orEmpty())
+    }
+
+    fun start() {
+        val manager = context.getSystemService(MediaSessionManager::class.java) ?: return
+        synchronized(lock) {
+            if (!started) {
+                try {
+                    manager.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
+                    started = true
+                } catch (_: SecurityException) {
+                    return
+                }
+            }
+        }
+        refresh()
+    }
+
+    fun refresh() {
+        val manager = context.getSystemService(MediaSessionManager::class.java) ?: return
+        if (!started) {
+            start()
+            return
+        }
+        val active = try {
+            manager.getActiveSessions(component)
+        } catch (_: SecurityException) {
+            emptyList()
+        }
+        rebindControllers(active)
+    }
+
+    private fun rebindControllers(next: List<MediaController>) {
+        synchronized(lock) {
+            controllers.forEach { runCatching { it.unregisterCallback(controllerCallback) } }
+            controllers = next
+            controllers.forEach { runCatching { it.registerCallback(controllerCallback, mainHandler) } }
+        }
+        emitCurrent()
+    }
+
+    private fun emitCurrent() {
+        val info = synchronized(lock) {
+            extractNowPlaying(controllers)
+        }
+        val changed = synchronized(lock) {
+            if (lastEmitted == info) false else {
+                lastEmitted = info
+                true
+            }
+        }
+        if (changed) onChanged(info)
+    }
+
+    companion object {
+        internal fun extractNowPlaying(controllers: List<MediaController>): NowPlayingInfo {
+            val playing = controllers.firstOrNull {
+                it.playbackState?.state == PlaybackState.STATE_PLAYING
+            } ?: return NowPlayingInfo()
+            val meta = playing.metadata ?: return NowPlayingInfo()
+            val title = (meta.getString(MediaMetadata.METADATA_KEY_TITLE)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
+                ?: "").trim()
+            if (title.isEmpty()) return NowPlayingInfo()
+            val artist = (meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+                ?: meta.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
+                ?: "").trim()
+            return NowPlayingInfo(title = title, artist = artist)
+        }
+    }
+}
 
 internal data class MediaSearchRequest(
     val query: String,
