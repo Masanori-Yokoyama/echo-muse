@@ -50,6 +50,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import jp.nuits.echomuse.service.ChatAction
@@ -67,13 +68,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import jp.nuits.echomuse.service.CallPhase
 import jp.nuits.echomuse.service.CommandPermissions
+import jp.nuits.echomuse.service.CustomWakeEnrollmentState
 import jp.nuits.echomuse.service.EchoMuseRuntime
 import jp.nuits.echomuse.service.EchoMuseService
 import jp.nuits.echomuse.service.EchoMuseUiState
+import jp.nuits.echomuse.service.EnrollmentStep
 import jp.nuits.echomuse.service.ErrorSeverity
 import jp.nuits.echomuse.service.MediaAccessService
 import jp.nuits.echomuse.service.ScreenStage
 import jp.nuits.echomuse.service.WakeTest
+import jp.nuits.echomuse.wake.CustomWakeEngine
+import jp.nuits.echomuse.wake.DtwMatcher
 import jp.nuits.muse.protocol.AvatarAssets
 import jp.nuits.muse.protocol.GadgetStateStore
 import java.time.LocalDateTime
@@ -265,6 +270,7 @@ class MainActivity : Activity() {
     private lateinit var setupContainer: FrameLayout
     private lateinit var settingsOverlay: FrameLayout
     private lateinit var settingsList: FrameLayout
+    private lateinit var enrollmentView: CustomWakeEnrollmentView
 
     private lateinit var micState: TextView
     private lateinit var talk: TextView
@@ -451,8 +457,12 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (::settingsOverlay.isInitialized && settingsOverlay.visibility == View.VISIBLE) {
-            if (tuning.visibility == View.VISIBLE) EchoMuseRuntime.endWakeTuning()
-            else settingsOverlay.visibility = View.GONE
+            when {
+                ::enrollmentView.isInitialized && enrollmentView.visibility == View.VISIBLE ->
+                    EchoMuseRuntime.cancelCustomWakeEnrollment()
+                tuning.visibility == View.VISIBLE -> EchoMuseRuntime.endWakeTuning()
+                else -> settingsOverlay.visibility = View.GONE
+            }
             return
         }
         val st = EchoMuseRuntime.state.value
@@ -477,6 +487,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (EchoMuseRuntime.state.value.customWakeEnrollment != null) EchoMuseRuntime.cancelCustomWakeEnrollment()
         if (EchoMuseRuntime.state.value.wakeTuning) EchoMuseRuntime.endWakeTuning()
         EchoMuseRuntime.commandPermissions.openSettings = null
         resumed = false
@@ -538,10 +549,12 @@ class MainActivity : Activity() {
         suspendedPanel = buildSuspendedLayout()
         settingsList = buildSettingsList()
         tuning = WakeTuning()
+        enrollmentView = CustomWakeEnrollmentView()
         settingsOverlay = FrameLayout(this).apply {
             visibility = View.GONE
             addView(settingsList, MATCH_PARENT, MATCH_PARENT)
             addView(tuning, MATCH_PARENT, MATCH_PARENT)
+            addView(enrollmentView, MATCH_PARENT, MATCH_PARENT)
         }
 
         perimeterView = PerimeterFrameView(this)
@@ -983,28 +996,84 @@ class MainActivity : Activity() {
     private inner class WakeTuning : FrameLayout(this@MainActivity) {
         private val secondary = 0xFFDFE9FF.toInt()
         private val amber = 0xFFFFCF87.toInt()
+        private val danger = 0xFFFF8E8E.toInt()
         private var draft = WakeTest.DEFAULT
-        private val status = label("", 25, true).apply {
+        private var updatingSeekBar = false
+        private val status = label("", 23, true).apply {
             gravity = Gravity.START or Gravity.CENTER_VERTICAL
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         private val hint = caption()
-        private val score = label("", 26, true)
+        private val score = label("", 25, true)
         private val thresholdTitle = caption(Gravity.END)
-        private val threshold = label("", 27, true)
+        private val threshold = label("", 26, true)
         private val chart = WakeScoreChart(context)
+        private val meanCaption = caption()
         private val raw = caption(Gravity.END)
-        private val current = label("", 26, true)
+        private val current = label("", 25, true)
         private val note = caption()
+        private val registerHeaderBtn = button(getString(R.string.custom_wake_register), 18) {
+            if (!EchoMuseRuntime.beginCustomWakeEnrollment()) {
+                Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
         private val save = button(getString(R.string.tune_save)) { EchoMuseRuntime.endWakeTuning(draft) }
         private val test = button("") { EchoMuseRuntime.startWakeTest(draft) }
         private val choices = presets.mapValues { (cutoff, title) ->
             button(getString(title)) { changeTo(cutoff) }
         }
-        private val decrease = button("−", 30) { changeTo(draft - 1) }
-        private val increase = button("+", 30) { changeTo(draft + 1) }
+        private val decrease = button("−", 28) { changeTo(draft - 1) }
+        private val increase = button("+", 28) { changeTo(draft + 1) }
 
-        private fun caption(align: Int = Gravity.START) = label("", 17).apply {
+        // Custom voice row (unregistered vs registered)
+        private val customUnregisteredRow = FrameLayout(context)
+        private val customRegisteredRow = FrameLayout(context)
+        private val customRegisterCta = button(getString(R.string.custom_wake_register), 19) {
+            if (!EchoMuseRuntime.beginCustomWakeEnrollment()) {
+                Toast.makeText(context, R.string.tune_unavailable, Toast.LENGTH_SHORT).show()
+            }
+        }
+        private val customSwitch = android.widget.Switch(context).apply {
+            thumbTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(mint, Color.LTGRAY))
+            trackTintList = android.content.res.ColorStateList(
+                arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(0xFF338881.toInt(), 0xFF65718B.toInt()))
+            switchMinWidth = 64
+            setOnClickListener { EchoMuseRuntime.setCustomWakeEnabled(isChecked) }
+        }
+        private val customThresholdLabel = label("", 18, true).apply {
+            setTextColor(mint)
+            gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        }
+        private val customSeekBar = SeekBar(context).apply {
+            max = ((DtwMatcher.MAX_THRESHOLD - DtwMatcher.MIN_THRESHOLD) * 100f).toInt()
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    val value = DtwMatcher.MIN_THRESHOLD + progress / 100f
+                    customThresholdLabel.text = getString(
+                        R.string.custom_wake_threshold_label,
+                        String.format(Locale.ROOT, "%.2f", value),
+                    )
+                    if (fromUser && !updatingSeekBar) {
+                        EchoMuseRuntime.setCustomWakeThreshold(value)
+                    }
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        private val customDeleteBtn = button(getString(R.string.custom_wake_delete), 18) {
+            AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle(R.string.custom_wake_delete_title)
+                .setMessage(R.string.custom_wake_delete_message)
+                .setPositiveButton(R.string.custom_wake_delete_confirm) { _, _ ->
+                    EchoMuseRuntime.deleteCustomWakeProfile()
+                }
+                .setNegativeButton(R.string.dialog_cancel, null)
+                .show()
+        }
+
+        private fun caption(align: Int = Gravity.START) = label("", 16).apply {
             gravity = align or Gravity.CENTER_VERTICAL
             setTextColor(secondary)
         }
@@ -1022,54 +1091,76 @@ class MainActivity : Activity() {
             place(roundButton(R.drawable.ic_back, getString(R.string.tune_back)) {
                 EchoMuseRuntime.endWakeTuning()
             }.apply { background = roundedBg(0xFF314161.toInt(), 27f) }, 40, 11, 54, 54)
-            place(label(getString(R.string.tune_title), 30, true).apply {
+            place(label(getString(R.string.tune_title), 28, true).apply {
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            }, 112, 8, 650, 60)
+            }, 112, 8, 420, 60)
+            registerHeaderBtn.setPadding(20, 0, 20, 0)
+            place(registerHeaderBtn, 548, 12, 244, 52)
             save.selectOption(true)
             place(save, 808, 12, 112, 52)
 
             val trial = settingsPanel()
-            place(trial, 20, 76, 376, 236)
-            trial.place(status, 20, 20, 336, 52)
-            trial.place(hint, 20, 72, 336, 56)
-            // Wrap the icon and translated text together, with equal space on both sides.
-            test.icon(R.drawable.ic_mic, 26)
-            test.setPadding(32, 0, 32, 0)
-            trial.addView(test, FrameLayout.LayoutParams(WRAP_CONTENT, 58, Gravity.CENTER_HORIZONTAL).apply {
-                topMargin = 149
+            place(trial, 20, 72, 376, 202)
+            trial.place(status, 20, 14, 336, 46)
+            trial.place(hint, 20, 62, 336, 48)
+            test.icon(R.drawable.ic_mic, 24)
+            test.setPadding(28, 0, 28, 0)
+            trial.addView(test, FrameLayout.LayoutParams(WRAP_CONTENT, 54, Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = 126
             })
 
             val results = settingsPanel()
-            place(results, 408, 76, 532, 236)
+            place(results, 408, 72, 532, 202)
             results.place(caption().apply {
                 text = getString(R.string.tune_score)
                 setTextColor(mint)
-            }, 20, 10, 94, 40)
-            results.place(score, 114, 10, 100, 40)
+            }, 20, 8, 94, 36)
+            results.place(score, 114, 8, 100, 36)
             thresholdTitle.setTextColor(amber)
-            results.place(thresholdTitle, 222, 10, 210, 40)
-            results.place(threshold, 434, 10, 82, 40)
-            results.place(chart, 20, 55, 492, 129)
-            results.place(caption().apply { text = getString(R.string.tune_mean) }, 20, 189, 280, 36)
-            results.place(raw, 300, 189, 212, 36)
+            results.place(thresholdTitle, 222, 8, 210, 36)
+            results.place(threshold, 434, 8, 82, 36)
+            results.place(chart, 20, 48, 492, 110)
+            results.place(meanCaption, 20, 162, 310, 32)
+            results.place(raw, 332, 162, 180, 32)
 
             val adjustment = settingsPanel()
-            place(adjustment, 20, 324, 920, 136)
-            adjustment.place(label(getString(R.string.tune_sensitivity), 22, true).apply {
+            place(adjustment, 20, 282, 920, 96)
+            adjustment.place(label(getString(R.string.tune_sensitivity), 21, true).apply {
                 setTextColor(mint)
                 gravity = Gravity.START or Gravity.CENTER_VERTICAL
-            }, 20, 18, 116, 56)
-            choices.values.forEachIndexed { i, choice -> adjustment.place(choice, 144 + 108 * i, 20, 96, 52) }
-            adjustment.place(label(getString(R.string.tune_threshold), 22, true).apply {
+            }, 20, 10, 116, 48)
+            choices.values.forEachIndexed { i, choice -> adjustment.place(choice, 144 + 108 * i, 10, 96, 46) }
+            adjustment.place(label(getString(R.string.tune_threshold), 21, true).apply {
                 setTextColor(mint)
                 gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            }, 480, 18, 184, 56)
+            }, 480, 10, 184, 48)
             decrease.contentDescription = getString(R.string.tune_decrease)
             increase.contentDescription = getString(R.string.tune_increase)
-            adjustment.place(decrease, 684, 18, 56, 56)
-            adjustment.place(current, 740, 18, 104, 56)
-            adjustment.place(increase, 844, 18, 56, 56)
-            adjustment.place(note, 20, 82, 880, 44)
+            adjustment.place(decrease, 684, 10, 56, 46)
+            adjustment.place(current, 740, 10, 104, 46)
+            adjustment.place(increase, 844, 10, 56, 46)
+            adjustment.place(note, 20, 58, 880, 34)
+
+            val customPanel = settingsPanel()
+            place(customPanel, 20, 386, 920, 82)
+            customPanel.addView(customUnregisteredRow, MATCH_PARENT, MATCH_PARENT)
+            customPanel.addView(customRegisteredRow, MATCH_PARENT, MATCH_PARENT)
+
+            customUnregisteredRow.place(caption().apply {
+                text = getString(R.string.custom_wake_unregistered_hint)
+            }, 20, 14, 650, 54)
+            customRegisterCta.selectOption(true)
+            customUnregisteredRow.place(customRegisterCta, 690, 15, 210, 52)
+
+            customRegisteredRow.place(label(getString(R.string.custom_wake_toggle), 20, true).apply {
+                setTextColor(mint)
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            }, 20, 14, 136, 54)
+            customRegisteredRow.place(customSwitch, 156, 15, 76, 52)
+            customRegisteredRow.place(customThresholdLabel, 248, 14, 152, 54)
+            customRegisteredRow.place(customSeekBar, 404, 18, 376, 46)
+            customDeleteBtn.setTextColor(danger)
+            customRegisteredRow.place(customDeleteBtn, 796, 15, 104, 52)
         }
 
         private fun TextView.enable(enabled: Boolean) {
@@ -1093,7 +1184,8 @@ class MainActivity : Activity() {
             val failed = trial?.failed == true
             val result = trial?.takeUnless { running || failed }
             val changed = result != null && result.threshold != draft
-            val color = if (failed || result?.detected == false) amber else mint
+            val hit = result?.anyDetected == true
+            val color = if (failed || (result != null && !hit)) amber else mint
             status.setTextColor(color)
             status.setText(when {
                 settling -> R.string.tune_preparing
@@ -1101,13 +1193,14 @@ class MainActivity : Activity() {
                 failed -> R.string.tune_failed
                 result == null -> R.string.tune_ready
                 result.detected -> R.string.tune_hit
+                result.customDetected -> R.string.tune_hit_custom
                 else -> R.string.tune_miss
             })
             status.icon(when {
-                failed || result?.detected == false -> R.drawable.ic_missed
-                result?.detected == true -> R.drawable.ic_detected
+                failed || (result != null && !hit) -> R.drawable.ic_missed
+                hit -> R.drawable.ic_detected
                 else -> R.drawable.ic_mic
-            }, 32, color)
+            }, 28, color)
             hint.setText(when {
                 settling -> R.string.tune_preparing_hint
                 failed -> R.string.tune_failed_hint
@@ -1122,6 +1215,18 @@ class MainActivity : Activity() {
             val testedThreshold = result?.threshold ?: draft
             score.text = result?.let { String.format(Locale.ROOT, "%.4f", it.peakMean) } ?: "—"
             raw.text = getString(R.string.tune_raw, result?.let { String.format(Locale.ROOT, "%.3f", it.peakScore) } ?: "—")
+            meanCaption.text = when {
+                result != null && st.customWakeRegistered && st.customWakeEnabled -> {
+                    val best = result.customBestScore
+                    if (best != null && best.isFinite()) {
+                        val fmt = String.format(Locale.ROOT, "%.2f", best)
+                        getString(if (result.customDetected) R.string.tune_custom_score_hit else R.string.tune_custom_score_miss, fmt)
+                    } else {
+                        getString(R.string.tune_custom_score_none, String.format(Locale.ROOT, "%.2f", st.customWakeThreshold))
+                    }
+                }
+                else -> getString(R.string.tune_mean)
+            }
             thresholdTitle.setText(if (changed) R.string.tune_previous else R.string.tune_threshold)
             threshold.text = formatThreshold(testedThreshold)
             chart.show(result?.means.orEmpty(), testedThreshold)
@@ -1132,12 +1237,212 @@ class MainActivity : Activity() {
             }
             test.enable(!running)
             save.enable(!running)
+            registerHeaderBtn.setText(if (st.customWakeRegistered) R.string.custom_wake_reregister else R.string.custom_wake_register)
+            registerHeaderBtn.enable(!running)
             decrease.enable(!running && draft > WakeTest.MIN_THRESHOLD)
             increase.enable(!running && draft < WakeTest.MAX_THRESHOLD)
             val sensitive = draft < WakeTest.HIGH
             note.setTextColor(if (sensitive) amber else secondary)
-            note.icon(R.drawable.ic_info, 22, if (sensitive) amber else secondary)
+            note.icon(R.drawable.ic_info, 20, if (sensitive) amber else secondary)
             note.setText(if (sensitive) R.string.tune_warning else R.string.tune_note)
+
+            customUnregisteredRow.visibility = if (st.customWakeRegistered) View.GONE else View.VISIBLE
+            customRegisteredRow.visibility = if (st.customWakeRegistered) View.VISIBLE else View.GONE
+            customRegisterCta.enable(!running)
+            if (st.customWakeRegistered) {
+                customSwitch.isChecked = st.customWakeEnabled
+                customSwitch.isEnabled = !running
+                customSeekBar.isEnabled = !running && st.customWakeEnabled
+                customSeekBar.alpha = if (st.customWakeEnabled) 1f else 0.45f
+                customThresholdLabel.alpha = if (st.customWakeEnabled) 1f else 0.45f
+                customDeleteBtn.enable(!running)
+                updatingSeekBar = true
+                val progress = ((st.customWakeThreshold - DtwMatcher.MIN_THRESHOLD) * 100f)
+                    .toInt().coerceIn(0, customSeekBar.max)
+                customSeekBar.progress = progress
+                customThresholdLabel.text = getString(
+                    R.string.custom_wake_threshold_label,
+                    String.format(Locale.ROOT, "%.2f", st.customWakeThreshold),
+                )
+                updatingSeekBar = false
+            }
+        }
+    }
+
+    private inner class CustomWakeEnrollmentView : FrameLayout(this@MainActivity) {
+        private val secondary = 0xFFDFE9FF.toInt()
+        private val amber = 0xFFFFCF87.toInt()
+        private val stepSegments = List(5) { View(context) }
+        private val progressLabel = label("", 20, true).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(mint)
+        }
+        private val badgeLabel = label("", 20, true).apply {
+            setPadding(24, 0, 24, 0)
+        }
+        private val promptLabel = label("", 28, true).apply {
+            gravity = Gravity.CENTER
+        }
+        private val detailLabel = label("", 19).apply {
+            gravity = Gravity.CENTER
+            setTextColor(secondary)
+        }
+        private val cancelBtn = label(getString(R.string.dialog_cancel), 20, true).apply {
+            background = settingsButtonBackground()
+            setOnClickListener { EchoMuseRuntime.cancelCustomWakeEnrollment() }
+        }
+        private val retryBtn = label(getString(R.string.enroll_action_retry), 20, true).apply {
+            background = settingsButtonBackground()
+            setOnClickListener { EchoMuseRuntime.retryCurrentEnrollmentStep() }
+        }
+        private val adjustBtn = label("", 20, true).apply {
+            background = roundedBg(mint, 24f)
+            setTextColor(ink)
+            setOnClickListener { EchoMuseRuntime.applySuggestedEnrollmentThreshold() }
+        }
+        private val saveBtn = label(getString(R.string.enroll_action_save), 21, true).apply {
+            background = roundedBg(mint, 24f)
+            setTextColor(ink)
+            setOnClickListener {
+                if (EchoMuseRuntime.commitCustomWakeEnrollment()) {
+                    Toast.makeText(context, R.string.enroll_saved_toast, Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, R.string.enroll_save_failed_toast, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        init {
+            visibility = View.GONE
+            isClickable = true
+            setBackgroundColor(0xFF0B1123.toInt())
+
+            place(roundButton(R.drawable.ic_back, getString(R.string.dialog_cancel)) {
+                EchoMuseRuntime.cancelCustomWakeEnrollment()
+            }.apply { background = roundedBg(0xFF314161.toInt(), 27f) }, 40, 11, 54, 54)
+            place(label(getString(R.string.enroll_title), 28, true).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            }, 112, 8, 520, 60)
+            place(progressLabel, 680, 16, 240, 44)
+
+            val segW = 168
+            val segGap = 10
+            stepSegments.forEachIndexed { idx, seg ->
+                place(seg, 40 + idx * (segW + segGap), 76, segW, 10)
+            }
+
+            val card = settingsPanel()
+            place(card, 40, 102, 880, 260)
+            card.addView(badgeLabel, FrameLayout.LayoutParams(WRAP_CONTENT, 42, Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = 20
+            })
+            card.place(promptLabel, 32, 76, 816, 78)
+            card.place(detailLabel, 40, 162, 800, 82)
+
+            place(cancelBtn, 40, 384, 180, 62)
+            place(retryBtn, 240, 384, 210, 62)
+            place(adjustBtn, 470, 384, 450, 62)
+            place(saveBtn, 620, 384, 300, 62)
+        }
+
+        fun render(enroll: CustomWakeEnrollmentState) {
+            visibility = View.VISIBLE
+            val stepNum = when (enroll.step) {
+                EnrollmentStep.SAMPLE_1 -> 1
+                EnrollmentStep.SAMPLE_2 -> 2
+                EnrollmentStep.SAMPLE_3 -> 3
+                EnrollmentStep.POSITIVE_TEST -> 4
+                EnrollmentStep.NEGATIVE_TEST -> 5
+                EnrollmentStep.READY_TO_SAVE -> 6
+            }
+            progressLabel.text = if (enroll.canSave) {
+                getString(R.string.enroll_step_done)
+            } else {
+                getString(R.string.enroll_step_progress, stepNum)
+            }
+
+            stepSegments.forEachIndexed { idx, seg ->
+                val activeIdx = idx + 1
+                val bgColor = when {
+                    activeIdx < stepNum -> mint
+                    activeIdx == stepNum -> amber
+                    else -> 0xFF283757.toInt()
+                }
+                seg.background = roundedBg(bgColor, 5f)
+            }
+
+            val badgeColor = when {
+                enroll.canSave -> mint
+                enroll.listening -> mint
+                else -> amber
+            }
+            badgeLabel.setTextColor(ink)
+            badgeLabel.background = roundedBg(badgeColor, 21f)
+            badgeLabel.setText(when {
+                enroll.canSave -> R.string.enroll_badge_ready
+                enroll.listening -> R.string.enroll_badge_listening
+                else -> R.string.enroll_badge_review
+            })
+
+            promptLabel.text = when (enroll.step) {
+                EnrollmentStep.SAMPLE_1 -> getString(R.string.enroll_prompt_sample, 1)
+                EnrollmentStep.SAMPLE_2 -> getString(R.string.enroll_prompt_sample, 2)
+                EnrollmentStep.SAMPLE_3 -> getString(R.string.enroll_prompt_sample, 3)
+                EnrollmentStep.POSITIVE_TEST -> getString(R.string.enroll_prompt_positive)
+                EnrollmentStep.NEGATIVE_TEST -> getString(R.string.enroll_prompt_negative)
+                EnrollmentStep.READY_TO_SAVE -> getString(R.string.enroll_prompt_ready)
+            }
+
+            val fmtTh = String.format(Locale.ROOT, "%.2f", enroll.workingThreshold)
+            val issueText = when (enroll.lastIssue) {
+                CustomWakeEngine.CaptureIssue.TOO_SHORT -> getString(R.string.enroll_issue_short)
+                CustomWakeEngine.CaptureIssue.TOO_QUIET -> getString(R.string.enroll_issue_quiet)
+                CustomWakeEngine.CaptureIssue.TOO_NOISY -> getString(R.string.enroll_issue_noisy)
+                CustomWakeEngine.CaptureIssue.EXTRACTION_FAILED -> getString(R.string.enroll_issue_failed)
+                null -> null
+            }
+
+            if (issueText != null) {
+                detailLabel.setTextColor(amber)
+                detailLabel.text = issueText
+            } else {
+                detailLabel.setTextColor(if (!enroll.listening && !enroll.canSave) amber else secondary)
+                detailLabel.text = when (enroll.step) {
+                    EnrollmentStep.SAMPLE_1, EnrollmentStep.SAMPLE_2, EnrollmentStep.SAMPLE_3 ->
+                        getString(R.string.enroll_hint_sample)
+                    EnrollmentStep.POSITIVE_TEST -> {
+                        val pos = enroll.positiveScore
+                        if (!enroll.listening && pos != null) {
+                            getString(R.string.enroll_positive_miss, String.format(Locale.ROOT, "%.2f", pos), fmtTh)
+                        } else {
+                            getString(R.string.enroll_hint_positive, fmtTh)
+                        }
+                    }
+                    EnrollmentStep.NEGATIVE_TEST -> {
+                        val neg = enroll.negativeScore
+                        if (!enroll.listening && neg != null) {
+                            getString(R.string.enroll_negative_hit, String.format(Locale.ROOT, "%.2f", neg), fmtTh)
+                        } else {
+                            getString(R.string.enroll_hint_negative, fmtTh)
+                        }
+                    }
+                    EnrollmentStep.READY_TO_SAVE -> {
+                        val pos = enroll.positiveScore?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "—"
+                        val neg = enroll.negativeScore?.takeIf { it.isFinite() }?.let { String.format(Locale.ROOT, "%.2f", it) } ?: "∞"
+                        getString(R.string.enroll_hint_ready, pos, neg)
+                    }
+                }
+            }
+
+            val suggested = enroll.suggestedThreshold
+            retryBtn.visibility = if (!enroll.listening && !enroll.canSave) View.VISIBLE else View.GONE
+            if (suggested != null && !enroll.canSave) {
+                adjustBtn.visibility = View.VISIBLE
+                adjustBtn.text = getString(R.string.enroll_action_apply_adjust, String.format(Locale.ROOT, "%.2f", suggested))
+            } else {
+                adjustBtn.visibility = View.GONE
+            }
+            saveBtn.visibility = if (enroll.canSave) View.VISIBLE else View.GONE
         }
     }
 
@@ -1596,6 +1901,14 @@ class MainActivity : Activity() {
     private fun formatThreshold(value: Int) = String.format(Locale.ROOT, "%.2f", value / 100f)
 
     private fun renderSettings(st: EchoMuseUiState) {
+        val enroll = st.customWakeEnrollment
+        if (enroll != null) {
+            settingsList.visibility = View.GONE
+            tuning.visibility = View.GONE
+            enrollmentView.render(enroll)
+            return
+        }
+        enrollmentView.visibility = View.GONE
         settingsList.visibility = if (st.wakeTuning) View.GONE else View.VISIBLE
         if (st.wakeTuning) {
             tuning.render(st)

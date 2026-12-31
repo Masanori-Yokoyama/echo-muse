@@ -1,5 +1,6 @@
 package jp.nuits.echomuse.service
 
+import jp.nuits.echomuse.wake.DtwMatcher
 import jp.nuits.muse.protocol.AvatarAssets
 
 enum class ScreenStage {
@@ -53,6 +54,13 @@ data class EchoMuseUiState(
     val hardwareMicMuted: Boolean = false,
     val micRms: Int = 0,
     val lastWakeScore: Float = 0f,
+    val lastWakeSource: WakeTriggerSource? = null,
+    val lastCustomWakeScore: Float? = null,
+    val customWakeRegistered: Boolean = false,
+    val customWakeEnabled: Boolean = false,
+    val customWakeThreshold: Float = DtwMatcher.DEFAULT_THRESHOLD,
+    val customWakeCalibratedThreshold: Float = DtwMatcher.DEFAULT_THRESHOLD,
+    val customWakeEnrollment: CustomWakeEnrollmentState? = null,
     val callPhase: CallPhase = CallPhase.IDLE,
     val soundEffectActive: Boolean = false,
     val transcriptText: String = "",
