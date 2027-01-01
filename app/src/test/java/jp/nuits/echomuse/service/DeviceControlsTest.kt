@@ -78,6 +78,7 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
+                "media.list_players",
                 "media.play_search",
                 "light.get_status",
                 "light.set_power",
@@ -102,7 +103,7 @@ class DeviceControlsTest {
     }
 
     @Test fun rejectsUnpairedMediaAccess() {
-        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing", "media.play_search")) {
+        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing", "media.list_players", "media.play_search")) {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
         }
@@ -131,6 +132,18 @@ class DeviceControlsTest {
 
         assertEquals("invalid_params", expectFailure {
             MediaControls.buildSearchRequest(JSONObject().put("query", "Ado").put("focus", "invalid"))
+        }.code)
+
+        val amazon = MediaPlayerEntry("com.amazon.mp3", "Amazon Music", active = false)
+        val spotify = MediaPlayerEntry("com.spotify.music", "Spotify", active = false)
+        assertEquals(amazon, MediaControls.resolveTargetPlayer(listOf(amazon), null, null))
+        assertEquals(spotify, MediaControls.resolveTargetPlayer(listOf(amazon, spotify), null, "com.spotify.music"))
+        assertEquals(amazon, MediaControls.resolveTargetPlayer(listOf(amazon, spotify), "amazon", null))
+        assertEquals("player_required", expectFailure {
+            MediaControls.resolveTargetPlayer(listOf(amazon, spotify), null, null)
+        }.code)
+        assertEquals("unknown_player", expectFailure {
+            MediaControls.resolveTargetPlayer(listOf(amazon, spotify), "Apple Music", null)
         }.code)
 
         assertEquals(true, SwitchBotLightControls.parsePower(JSONObject().put("on", true)))
