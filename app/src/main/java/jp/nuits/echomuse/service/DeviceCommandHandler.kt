@@ -28,13 +28,13 @@ internal class DeviceCommandHandler(
         onBeforeStateUpdateForTest: (() -> Unit)? = null,
     ): JSONObject {
         return when {
-            name in MediaControls.descriptions -> {
+            name in MediaControls.descriptions || name == MediaControls.PLAY_SEARCH -> {
                 if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {
                     throw CommandFailure("unpaired", "unpaired")
                 }
                 val ctx = appContext() ?: throw CommandFailure("unavailable", "device unavailable")
                 if (!MediaControls.hasAccess(ctx)) throw CommandPermissions.missingAccess()
-                MediaControls.execute(ctx, name)
+                MediaControls.execute(ctx, name, params)
             }
             WakeCommandController.isWakeCommandName(name) -> {
                 if (ownerKey == null || store()?.matchesPairing(ownerKey) != true) {

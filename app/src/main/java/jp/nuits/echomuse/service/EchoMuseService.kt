@@ -496,9 +496,13 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
-- Use `media.play`, `media.pause`, `media.next`, `media.previous`, and `media.now_playing` for the active Android media player. Use pause for stop requests. These commands cannot launch a player.
+- For music requests on this device (such as playing an artist, song, album, or "play something" on Amazon Music), ALWAYS use `media.play_search` with `query` (or empty `query` for recommended music) instead of asking the user to connect Spotify or pick manually. Also use `media.play`, `media.pause` (for stop requests), `media.next`, `media.previous`, and `media.now_playing`.
+- Use `light.get_status`, `light.set_power`, `light.set_brightness` (1-100%), and `light.set_color_temperature` (2700-6500K; 2700K warm, 4500K neutral, 6500K cool) to control the room ceiling light. If `unreachable` is returned, tell the user the wall switch may be off.
 ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))}
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
+
+    @Volatile
+    private var nowPlayingMonitor: NowPlayingMonitor? = null
 
     fun initialize(context: Context) {
         val ctx = context.applicationContext
@@ -528,6 +532,12 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
                 val dir = File(ctx.filesDir, "musegadget")
                 storeDir = dir
                 store = GadgetStateStore(dir)
+                nowPlayingMonitor = NowPlayingMonitor(ctx) { info ->
+                    _state.update { s ->
+                        if (s.nowPlayingTitle == info.title && s.nowPlayingArtist == info.artist) s
+                        else s.copy(nowPlayingTitle = info.title, nowPlayingArtist = info.artist)
+                    }
+                }
             }
         }
         refreshStateFromDisk()
@@ -543,6 +553,21 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         _state.update { it.copy(hasMicPermission = hasMic) }
         if (hasMic) {
             capture.ensureAudioLoop()
+        }
+        nowPlayingMonitor?.refresh()
+    }
+
+    fun refreshNowPlaying() {
+        nowPlayingMonitor?.refresh()
+    }
+
+    fun setSwitchBotConfig(token: String, secret: String, deviceId: String = ""): Result<Unit> {
+        val dir = storeDir ?: return Result.failure(IllegalStateException("Not initialized"))
+        return try {
+            SwitchBotConfigStore(dir).save(SwitchBotConfig(token = token, secret = secret, deviceId = deviceId))
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -1869,6 +1894,7 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         ensureLinkLoop()
         ensureTokenRotationLoop()
         ensureAvatarSyncLoop()
+        nowPlayingMonitor?.start()
         if (_state.value.hasMicPermission) {
             capture.ensureAudioLoop()
         }
@@ -2410,7 +2436,50 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
             ) { params -> invokeGuarded("display.set_brightness", params) },
         ) + chatCommands(session, ownerKey) + wakeCommands + MediaControls.descriptions.map { (name, description) ->
             Command(name = name, description = description) { params -> invokeGuarded(name, params) }
-        }
+        } + listOf(
+            Command(
+                name = MediaControls.PLAY_SEARCH,
+                description = "Search and play music by artist, song, album, or empty query (play anything) on the media player (e.g. Amazon Music).",
+                optional = mapOf(
+                    "query" to Parameter(JsonType.STRING, "Search query such as artist, song, album, or playlist. Empty string plays recommended music."),
+                    "artist" to Parameter(JsonType.STRING, "Optional artist name."),
+                    "title" to Parameter(JsonType.STRING, "Optional track title."),
+                    "album" to Parameter(JsonType.STRING, "Optional album title."),
+                    "focus" to Parameter(JsonType.STRING, "Optional focus: artist, track, album, playlist, or any."),
+                ),
+            ) { params -> invokeGuarded(MediaControls.PLAY_SEARCH, params) },
+            Command(
+                name = SwitchBotLightControls.GET_STATUS,
+                description = "Get the current power, brightness percent, and color temperature of the room ceiling light.",
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.GET_STATUS, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_POWER,
+                description = "Turn the room ceiling light on or off.",
+                required = mapOf("on" to Parameter(JsonType.BOOLEAN, "True to turn on, false to turn off.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_POWER, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_BRIGHTNESS,
+                description = "Set the room ceiling light brightness from 1 to 100 percent.",
+                required = mapOf("percent" to Parameter(JsonType.INTEGER, "Brightness percentage from 1 to 100 inclusive.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_BRIGHTNESS, params)
+            },
+            Command(
+                name = SwitchBotLightControls.SET_COLOR_TEMP,
+                description = "Set the room ceiling light color temperature in Kelvin (2700 warm to 6500 daylight).",
+                required = mapOf("kelvin" to Parameter(JsonType.INTEGER, "Color temperature in Kelvin from 2700 to 6500.")),
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                SwitchBotLightControls.execute(storeDir, SwitchBotLightControls.SET_COLOR_TEMP, params)
+            },
+        )
     }
 
     internal suspend fun dispatchDeviceCommand(name: String, params: JSONObject, ownerKey: String): JSONObject {
@@ -2530,6 +2599,7 @@ class EchoMuseService : Service() {
 class AdminCommandReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_SET_TOKEN = "jp.nuits.echomuse.ACTION_SET_TOKEN"
+        const val ACTION_SET_SWITCHBOT_CONFIG = "jp.nuits.echomuse.ACTION_SET_SWITCHBOT_CONFIG"
         const val ACTION_START_PAIRING = "jp.nuits.echomuse.ACTION_START_PAIRING"
         const val ACTION_STOP_PAIRING = "jp.nuits.echomuse.ACTION_STOP_PAIRING"
         const val ACTION_START_CALL = "jp.nuits.echomuse.ACTION_START_CALL"
@@ -2553,6 +2623,18 @@ class AdminCommandReceiver : BroadcastReceiver() {
                 resultCode = if (res.isSuccess) 0 else 1
                 resultData = if (res.isSuccess) {
                     "OK: ${EchoMuseRuntime.state.value.sdkTokenFingerprint}"
+                } else {
+                    "ERROR: ${res.exceptionOrNull()?.message}"
+                }
+            }
+            ACTION_SET_SWITCHBOT_CONFIG -> {
+                val tok = intent.getStringExtra("token") ?: ""
+                val sec = intent.getStringExtra("secret") ?: ""
+                val devId = intent.getStringExtra("device_id") ?: ""
+                val res = EchoMuseRuntime.setSwitchBotConfig(tok, sec, devId)
+                resultCode = if (res.isSuccess) 0 else 1
+                resultData = if (res.isSuccess) {
+                    "OK: switchbot config saved"
                 } else {
                     "ERROR: ${res.exceptionOrNull()?.message}"
                 }

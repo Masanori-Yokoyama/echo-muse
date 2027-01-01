@@ -78,6 +78,11 @@ class DeviceControlsTest {
                 "media.next",
                 "media.previous",
                 "media.now_playing",
+                "media.play_search",
+                "light.get_status",
+                "light.set_power",
+                "light.set_brightness",
+                "light.set_color_temperature",
             ),
             names,
         )
@@ -97,7 +102,7 @@ class DeviceControlsTest {
     }
 
     @Test fun rejectsUnpairedMediaAccess() {
-        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing")) {
+        for (name in listOf("media.play", "media.pause", "media.next", "media.previous", "media.now_playing", "media.play_search")) {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
         }
@@ -112,6 +117,46 @@ class DeviceControlsTest {
             val failure = expectFailure { EchoMuseRuntime.executeDeviceCommand(name, JSONObject()) }
             assertEquals("unpaired", failure.code)
         }
+    }
+
+    @Test fun buildsMediaSearchRequestsAndValidatesSwitchBotLight() {
+        val artistOnly = MediaControls.buildSearchRequest(JSONObject().put("artist", "米津玄師"))
+        assertEquals("米津玄師", artistOnly.query)
+        assertEquals("米津玄師", artistOnly.artist)
+        assertEquals("vnd.android.cursor.item/artist", artistOnly.focusMimeType)
+
+        val playAnything = MediaControls.buildSearchRequest(JSONObject())
+        assertEquals("", playAnything.query)
+        assertEquals(null, playAnything.focusMimeType)
+
+        assertEquals("invalid_params", expectFailure {
+            MediaControls.buildSearchRequest(JSONObject().put("query", "Ado").put("focus", "invalid"))
+        }.code)
+
+        assertEquals(true, SwitchBotLightControls.parsePower(JSONObject().put("on", true)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parsePower(JSONObject().put("on", "yes"))
+        }.code)
+
+        assertEquals(1, SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 1)))
+        assertEquals(100, SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 100)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parseBrightness(JSONObject().put("percent", 0))
+        }.code)
+
+        assertEquals(2700, SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 2700)))
+        assertEquals(6500, SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 6500)))
+        assertEquals("invalid_params", expectFailure {
+            SwitchBotLightControls.parseColorTemperature(JSONObject().put("kelvin", 2600))
+        }.code)
+
+        val sign = SwitchBotApiClient.computeSign("token", "secret", "1700000000000", "nonce-1")
+        assertTrue(sign.isNotEmpty() && sign == sign.uppercase())
+
+        val devices = JSONObject(
+            """{"statusCode":100,"body":{"deviceList":[{"deviceId":"HUB1","deviceType":"Hub Mini"},{"deviceId":"LIGHT1","deviceType":"Ceiling Light"}]}}""",
+        )
+        assertEquals("LIGHT1", SwitchBotApiClient.findCeilingLightId(devices))
     }
 
     @Test fun rejectsInvalidInputsAndUnpairedChanges() {

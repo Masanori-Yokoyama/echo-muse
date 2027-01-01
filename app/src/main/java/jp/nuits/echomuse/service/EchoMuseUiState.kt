@@ -69,6 +69,8 @@ data class EchoMuseUiState(
     val transcriptUserParts: List<IntRange> = emptyList(),
     val hangupSeconds: Int = 0,
     val pinnedNotice: String = "",
+    val nowPlayingTitle: String = "",
+    val nowPlayingArtist: String = "",
     val nightDimEnabled: Boolean = false,
     val callLimitMinutes: Int = 5,
     val videoCallEnabled: Boolean = false,
