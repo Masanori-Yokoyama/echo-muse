@@ -496,7 +496,7 @@ A bedside and desk smart display running Echo Muse on LineageOS 18.1 with a 960x
 - Supports `display.card` to pin or clear a short reminder or status note on the ambient clock screen.
 - Supports `sound.play` to play an MP3 file stored on this VM (up to 512 KiB and 30 seconds).
 - Use `audio.set_volume` for media volume and `display.set_brightness` for system brightness. Both take an integer percent (0-100).
-- For music requests on this device (such as playing an artist, song, album, or "play something" on Amazon Music), ALWAYS use `media.play_search` with `query` (or empty `query` for recommended music) instead of asking the user to connect Spotify or pick manually. Also use `media.play`, `media.pause` (for stop requests), `media.next`, `media.previous`, and `media.now_playing`.
+- For music requests on this device (playing an artist, song, album, or "play something"), ALWAYS use `media.play_search` with `query` (or empty `query` for recommended music) and optional `player` name instead of suggesting external integrations. Use `media.list_players` to check available players. If `player_required`, `unknown_player`, or `player_launch_failed` is returned, tell the user the available players from the result. Also use `media.play`, `media.pause` (for stop), `media.next`, `media.previous`, and `media.now_playing`.
 - Use `light.get_status`, `light.set_power`, `light.set_brightness` (1-100%), and `light.set_color_temperature` (2700-6500K; 2700K warm, 4500K neutral, 6500K cool) to control the room ceiling light. If `unreachable` is returned, tell the user the wall switch may be off.
 ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))}
 - On permission_required, explain the requested access and ask the user to allow it and return to Echo Muse. On permission_pending, wait for the user. Do not repeat the command or claim success. The device retries once on return and displays the result locally."""
@@ -2439,15 +2439,30 @@ ${WakeCommandController.deviceGuideSection(s(R.string.wake_default, "Hey Muse"))
         } + listOf(
             Command(
                 name = MediaControls.PLAY_SEARCH,
-                description = "Search and play music by artist, song, album, or empty query (play anything) on the media player (e.g. Amazon Music).",
+                description = "Search and play music by artist, song, album, or empty query (play anything) on an Android media player. Auto-launches the player if needed.",
                 optional = mapOf(
                     "query" to Parameter(JsonType.STRING, "Search query such as artist, song, album, or playlist. Empty string plays recommended music."),
+                    "player" to Parameter(JsonType.STRING, "Optional media player name (from media.list_players). Omit to use active or last-used player."),
                     "artist" to Parameter(JsonType.STRING, "Optional artist name."),
                     "title" to Parameter(JsonType.STRING, "Optional track title."),
                     "album" to Parameter(JsonType.STRING, "Optional album title."),
                     "focus" to Parameter(JsonType.STRING, "Optional focus: artist, track, album, playlist, or any."),
                 ),
-            ) { params -> invokeGuarded(MediaControls.PLAY_SEARCH, params) },
+            ) { params ->
+                if (store?.matchesPairing(ownerKey) != true) throw CommandFailure("unpaired", "unpaired")
+                val ctx = appContext ?: throw CommandFailure("unavailable", "device unavailable")
+                if (!MediaControls.hasAccess(ctx)) {
+                    val requested = withContext(Dispatchers.Main.immediate) {
+                        if (store?.matchesPairing(ownerKey) != true) {
+                            CommandFailure("unpaired", "unpaired")
+                        } else {
+                            commandPermissions.request(MediaControls.PLAY_SEARCH, params, ownerKey, SystemClock.elapsedRealtime())
+                        }
+                    }
+                    throw requested
+                }
+                MediaControls.executePlaySearch(ctx, params)
+            },
             Command(
                 name = SwitchBotLightControls.GET_STATUS,
                 description = "Get the current power, brightness percent, and color temperature of the room ceiling light.",
